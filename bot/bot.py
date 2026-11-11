@@ -29,6 +29,7 @@ from telegram.ext import (
 )
 
 import transcriber as transcriber_mod
+import live_transcriber as live_mod
 import summarizer as summarizer_mod
 import filebrowser as filebrowser_mod
 import youtube as youtube_mod
@@ -138,6 +139,7 @@ _transcription_queue: asyncio.Queue = asyncio.Queue()
 _transcription_busy: bool = False          # True while worker is actively transcribing
 _pending_transcriptions: dict[str, str] = {}  # session_key → mp4_path
 _pending_send_transcript: dict[str, str] = {}  # token → txt_path
+_live_tx: dict[str, "live_mod.LiveTranscriber"] = {}  # token → live transcriber of a running session
 _pending_youtube_retry: dict[str, str] = {}  # token → mp4_path of a failed upload
 _background_tasks: set[asyncio.Task] = set()  # strong refs so fire-and-forget tasks aren't GC'd
 _pending_summarize_txt: dict[str, str] = {}   # token → txt_path
@@ -277,44 +279,142 @@ async def _transcription_worker(bot) -> None:
         await bot.send_message(chat_id, f"{verb} {label} ({model})…")
         try:
             txt, srt = await transcriber_mod.transcribe(mp4_path, model, WHISPER_LANGUAGE)
-            txt_obj = Path(txt)
-            # A re-transcription changes timestamp boundaries, so any previously
-            # generated hierarchical outline can no longer be used as evidence.
-            (txt_obj.parent / ".summary-timeline.txt").unlink(missing_ok=True)
-
-            # Update .metadata.json with transcript info
-            meta_path = txt_obj.parent / ".metadata.json"
-            if meta_path.exists():
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    meta["transcript"] = {
-                        "model": model,
-                        "transcribed_at": datetime.now().isoformat(),
-                    }
-                    meta_path.write_text(
-                        json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-                    )
-                except Exception:
-                    logger.warning("Could not update metadata after transcription")
-
-            token_send = secrets.token_hex(8)
-            _pending_send_transcript[token_send] = str(txt_obj)
             done_verb = "Retranscription done" if is_retranscribe else "Transcript saved"
-            kb_rows = [[InlineKeyboardButton("📄 Send Transcript", callback_data=f"send_txt:{token_send}")]]
-            if summarizer_mod.is_configured():
-                token_sum = secrets.token_hex(8)
-                _pending_summarize_txt[token_sum] = str(txt_obj)
-                kb_rows.append([InlineKeyboardButton("🤖 AI Summary", callback_data=f"summarize_txt:{token_sum}")])
-            await bot.send_message(
-                chat_id,
-                f"✅ {done_verb} — {label} ({model})\n  {txt_obj.stem}.txt\n  {txt_obj.stem}.srt",
-                reply_markup=InlineKeyboardMarkup(kb_rows),
-            )
+            await _announce_transcript(bot, chat_id, Path(txt), label, model, done_verb)
         except Exception as e:
             await bot.send_message(chat_id, f"Transcription failed ({label}): {e}")
         finally:
             _transcription_busy = False
             _transcription_queue.task_done()
+
+
+async def _announce_transcript(
+    bot, chat_id: int, txt_obj: Path, label: str, model: str, done_verb: str
+) -> None:
+    """Record a finished transcript in metadata and offer Send / AI Summary."""
+    # A re-transcription changes timestamp boundaries, so any previously
+    # generated hierarchical outline can no longer be used as evidence.
+    (txt_obj.parent / ".summary-timeline.txt").unlink(missing_ok=True)
+
+    # Update .metadata.json with transcript info
+    meta_path = txt_obj.parent / ".metadata.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["transcript"] = {
+                "model": model,
+                "transcribed_at": datetime.now().isoformat(),
+            }
+            meta_path.write_text(
+                json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            logger.warning("Could not update metadata after transcription")
+
+    token_send = secrets.token_hex(8)
+    _pending_send_transcript[token_send] = str(txt_obj)
+    kb_rows = [[InlineKeyboardButton("📄 Send Transcript", callback_data=f"send_txt:{token_send}")]]
+    if summarizer_mod.is_configured():
+        token_sum = secrets.token_hex(8)
+        _pending_summarize_txt[token_sum] = str(txt_obj)
+        kb_rows.append([InlineKeyboardButton("🤖 AI Summary", callback_data=f"summarize_txt:{token_sum}")])
+    await bot.send_message(
+        chat_id,
+        f"✅ {done_verb} — {label} ({model})\n  {txt_obj.stem}.txt\n  {txt_obj.stem}.srt",
+        reply_markup=InlineKeyboardMarkup(kb_rows),
+    )
+
+
+# ── Live (chunked) transcription prompt ──────────────────────────────────────
+
+_LIVE_CHOICES = {"medium": "medium", "large": "large-v3", "end": "end", "skip": "skip"}
+
+
+def _model_label(model: str) -> str:
+    return "Medium" if "medium" in model else "Large" if "large" in model else model
+
+
+def _live_choice_label(mode: str | None) -> str:
+    if mode == "end":
+        return "Wait till end of meeting"
+    if mode == "skip":
+        return "Skip"
+    return f"Live {_model_label(mode)}" if mode else ""
+
+
+def _live_prompt_text(session_num: int, name: str, live) -> str:
+    minutes = max(1, round(live_mod.LIVE_CHUNK_SECS / 60))
+    default = _model_label(WHISPER_MODEL)
+    text = (
+        f"🎙 <b>Session {session_num} — {html.escape(name)}</b>\n"
+        f"Transcription mode?\n\n"
+        f"• <b>Live</b> — transcribed every ~{minutes} min while recording, "
+        f"so the transcript is ready soon after the meeting.\n"
+        f"• <b>Wait till end</b> — choose Medium/Large after the meeting.\n\n"
+        f"Changeable until the first part is transcribed (~{minutes} min). "
+        f"No choice → Live {default}."
+    )
+    if live.mode:
+        text += f"\n\nSelected: <b>{_live_choice_label(live.mode)}</b>"
+    return text
+
+
+def _live_prompt_kb(token: str, live) -> InlineKeyboardMarkup:
+    def btn(label: str, choice: str) -> InlineKeyboardButton:
+        mark = "✓ " if live.mode == _LIVE_CHOICES[choice] else ""
+        return InlineKeyboardButton(mark + label, callback_data=f"livetx:{choice}:{token}")
+    return InlineKeyboardMarkup([
+        [btn("🎙 Live Medium", "medium"), btn("🎙 Live Large", "large")],
+        [btn("⏳ Wait till end", "end"), btn("⏭ Skip", "skip")],
+    ])
+
+
+async def _retire_live_prompt(bot, live, note: str) -> None:
+    """Replace the mode prompt's buttons with a one-line final status."""
+    if not live.prompt_msg_id:
+        return
+    try:
+        await bot.edit_message_text(
+            chat_id=live.chat_id, message_id=live.prompt_msg_id,
+            text=note, parse_mode="HTML", reply_markup=None,
+        )
+    except Exception as e:
+        logger.debug("Could not retire live transcription prompt: %s", e)
+    live.prompt_msg_id = None
+
+
+async def cb_live_tx(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, choice, token = query.data.split(":", 2)
+    live = _live_tx.get(token)
+    if live is None or not live.prompt_msg_id:
+        await query.answer("This recording has already ended.", show_alert=True)
+        return
+    if not live.choose(_LIVE_CHOICES[choice]):
+        await query.answer(
+            f"Already locked — live transcription ({_model_label(live.model)}) has started.",
+            show_alert=True,
+        )
+        return
+    await query.answer(f"Selected: {_live_choice_label(live.mode)}")
+    try:
+        await query.edit_message_text(
+            _live_prompt_text(live.session_num, live.name, live),
+            parse_mode="HTML", reply_markup=_live_prompt_kb(token, live),
+        )
+    except Exception as e:
+        logger.debug("Could not refresh live transcription prompt: %s", e)
+
+
+async def _finish_live_transcription(bot, chat_id: int, live, filename: str, label: str) -> None:
+    try:
+        txt, _ = await live.finish(filename)
+        await _announce_transcript(bot, chat_id, Path(txt), label, live.model, "Transcript saved")
+    except Exception as e:
+        logger.exception("Live transcription finish failed for %s", label)
+        await bot.send_message(
+            chat_id, f"Transcription failed ({label}): {e}\nRetry from /history."
+        )
 
 
 async def _transcribe_timeout(
@@ -1253,6 +1353,26 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
         session = store.find(user_id, session_num)
         if session:
             await _send_peek(session, chat_id, bot)
+        live.name = recorder.recording_prefix or folder
+        live.chat_id = chat_id
+        try:
+            msg = await bot.send_message(
+                chat_id, _live_prompt_text(session_num, live.name, live),
+                parse_mode="HTML", reply_markup=_live_prompt_kb(live_token, live),
+            )
+            live.prompt_msg_id = msg.message_id
+        except Exception:
+            logger.exception("Could not send live transcription prompt (session %d)", session_num)
+        live.start()
+
+    async def on_live_locked(model: str, auto: bool) -> None:
+        how = "no choice made — auto-selected" if auto else "locked"
+        await _retire_live_prompt(
+            bot, live,
+            f"🎙 <b>Session {session_num} — {html.escape(live.name)}</b>\n"
+            f"Live transcription: <b>{_model_label(model)}</b> ({how}). "
+            f"Parts are transcribed while recording.",
+        )
 
     async def on_stopped(filename: str, duration: str, size: str, auto_ended: bool = False) -> None:
         folder = Path(filename).parent.name
@@ -1268,7 +1388,23 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
             return
         reason = "Meeting ended by host" if auto_ended else "Stopped manually"
         session_key = str(session_num)
-        _pending_transcriptions[session_key] = filename
+        end_action = live.end_action()
+        _live_tx.pop(live_token, None)
+        name_html = html.escape(live.name or folder)
+        if end_action == "live":
+            await _retire_live_prompt(
+                bot, live,
+                f"🎙 <b>Session {session_num} — {name_html}</b>\n"
+                f"Live transcription: <b>{_model_label(live.model)}</b>.",
+            )
+        else:
+            await _retire_live_prompt(
+                bot, live,
+                f"🎙 <b>Session {session_num} — {name_html}</b>\n"
+                f"Transcription: <b>{_live_choice_label(live.mode) or 'Wait till end of meeting'}</b>.",
+            )
+        if end_action == "prompt":
+            _pending_transcriptions[session_key] = filename
 
         rows = []
         if filebrowser_mod.is_configured():
@@ -1282,23 +1418,39 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
                 )])
             except Exception as e:
                 logger.warning("Auto share-link creation failed for %s: %s", filename, e)
-        rows.append([
-            InlineKeyboardButton("🎙 Medium", callback_data=f"transcribe_medium:{session_key}"),
-            InlineKeyboardButton("🎙 Large",  callback_data=f"transcribe_large:{session_key}"),
-        ])
-        rows.append([InlineKeyboardButton("Skip", callback_data=f"skip:{session_key}")])
-        keyboard = InlineKeyboardMarkup(rows)
-
-        msg = await bot.send_message(
-            chat_id,
+        saved = (
             f"Recording saved — Session {session_num}\n"
             f"Folder: {folder}\nDuration: {duration}\nSize: {size}\nReason: {reason}\n\n"
-            f"Transcribe with Whisper? (auto-transcribes with Medium in 100s)",
-            reply_markup=keyboard,
         )
-        asyncio.create_task(
-            _transcribe_timeout(session_key, filename, chat_id, bot, msg.message_id)
-        )
+        if end_action == "live":
+            await bot.send_message(
+                chat_id,
+                saved + f"🎙 Live transcript ({_model_label(live.model)}): finishing the last part…",
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+            )
+            _spawn_background(_finish_live_transcription(
+                bot, chat_id, live, filename, f"Session {session_num}"
+            ))
+        elif end_action == "skip":
+            await bot.send_message(
+                chat_id,
+                saved + "Transcription skipped (chosen at start). Transcribe from /history if needed.",
+                reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+            )
+        else:
+            rows.append([
+                InlineKeyboardButton("🎙 Medium", callback_data=f"transcribe_medium:{session_key}"),
+                InlineKeyboardButton("🎙 Large",  callback_data=f"transcribe_large:{session_key}"),
+            ])
+            rows.append([InlineKeyboardButton("Skip", callback_data=f"skip:{session_key}")])
+            msg = await bot.send_message(
+                chat_id,
+                saved + "Transcribe with Whisper? (auto-transcribes with Medium in 100s)",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            asyncio.create_task(
+                _transcribe_timeout(session_key, filename, chat_id, bot, msg.message_id)
+            )
         if youtube_mod.is_configured() and Path(filename).exists():
             _spawn_background(
                 _youtube_upload_task(bot, chat_id, Path(filename), f"Session {session_num}")
@@ -1423,6 +1575,14 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
         on_breakout=on_breakout,
         on_breakout_result=on_breakout_result,
     )
+    live = live_mod.LiveTranscriber(
+        recorder, default_model=WHISPER_MODEL, language=WHISPER_LANGUAGE,
+        label=f"Session {session_num} (user {user_id})", on_locked=on_live_locked,
+    )
+    live.session_num = session_num
+    live.name = prefix or ""
+    live_token = secrets.token_hex(6)
+    _live_tx[live_token] = live
 
     async def _hourly_warning() -> None:
         while recorder.is_recording:
@@ -1448,6 +1608,14 @@ async def _launch_recording(user_id: int, chat_id: int, bot, p: dict) -> None:
             await recorder.record(url)
         finally:
             warning_task.cancel()
+            # finish() (spawned by on_stopped) owns the rest; on an errored
+            # session this just stops polling and keeps the partial transcript.
+            live.stop_polling()
+            if _live_tx.pop(live_token, None) is not None:
+                await _retire_live_prompt(
+                    bot, live,
+                    f"🎙 <b>Session {session_num}</b>\nRecording ended — live transcription stopped.",
+                )
             try:
                 await _display_pool.release(display_num)
             except Exception:
@@ -3471,14 +3639,15 @@ async def _post_stop(application: Application) -> None:
     global _shutting_down
     _shutting_down = True
     sessions = store.all_active()
-    if not sessions:
-        return
-    logger.info("Shutdown: finishing %d live recording(s)", len(sessions))
-    for s in sessions:
-        await s.recorder.stop()
-    _, pending = await asyncio.wait([s.task for s in sessions], timeout=SHUTDOWN_GRACE_SECS)
-    if pending:
-        logger.warning("Shutdown: %d recording(s) did not finish within %ds", len(pending), SHUTDOWN_GRACE_SECS)
+    if sessions:
+        logger.info("Shutdown: finishing %d live recording(s)", len(sessions))
+        for s in sessions:
+            await s.recorder.stop()
+        _, pending = await asyncio.wait([s.task for s in sessions], timeout=SHUTDOWN_GRACE_SECS)
+        if pending:
+            logger.warning("Shutdown: %d recording(s) did not finish within %ds", len(pending), SHUTDOWN_GRACE_SECS)
+    # The Whisper worker is a child process — don't leave it running.
+    await transcriber_mod.shutdown()
 
 
 def _cleanup_stale_wavs() -> None:
@@ -3563,6 +3732,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_breakout_join,       pattern=r"^breakout_join_\d+$"))
     app.add_handler(CallbackQueryHandler(cb_breakout_decline,    pattern=r"^breakout_decline_\d+$"))
     app.add_handler(CallbackQueryHandler(_handle_transcribe_callback, pattern=r"^(transcribe_medium|transcribe_large|skip):"))
+    app.add_handler(CallbackQueryHandler(cb_live_tx,             pattern=r"^livetx:(medium|large|end|skip):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, msg_handler))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))  # catch-all — must be last
     logger.info("Zoomy bot started (@baboon_zoomy_bot)")

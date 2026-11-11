@@ -502,6 +502,12 @@ class ZoomRecorder:
         self._paused: bool = False
         self._paused_total: float = 0.0          # accumulated paused seconds
         self._pause_started: Optional[float] = None
+        # monotonic time the segment FFmpeg is writing now was started — lets
+        # the live transcriber tell how much of it is already on disk.
+        self._segment_started: Optional[float] = None
+        # True from the moment recording winds down (segments get concatenated
+        # and deleted) — the live transcriber must not touch them any more.
+        self._finalizing: bool = False
         self._auto_ended = False
         self._ffmpeg: Optional[subprocess.Popen] = None
         self._ffmpeg_log = None
@@ -525,6 +531,20 @@ class ZoomRecorder:
         if self._paused and self._pause_started is not None:
             total -= time.monotonic() - self._pause_started
         return int(max(0, total))
+
+    def live_segments(self) -> Optional[tuple[list[Path], Optional[float]]]:
+        """Snapshot for the live transcriber.
+
+        Returns (segment files so far, seconds written into the last one), the
+        second item being None when no segment is being written right now
+        (paused). Returns None when not recording or while finalizing.
+        """
+        if not self.is_recording or self._finalizing or not self._segments:
+            return None
+        active = None
+        if self._ffmpeg is not None and not self._paused and self._segment_started is not None:
+            active = time.monotonic() - self._segment_started
+        return list(self._segments), active
 
     def elapsed_str(self) -> str:
         return _fmt_duration(self.recording_elapsed_secs())
@@ -552,6 +572,7 @@ class ZoomRecorder:
 
     async def record(self, url: str) -> None:
         self.is_recording = True
+        self._finalizing = False
         self.current_url = url
         self._stop_event.clear()
         self._start_time = time.monotonic()
@@ -631,6 +652,7 @@ class ZoomRecorder:
                 self._chrome_height = chrome_height
                 self._segments = [self.output_path]
                 self._ffmpeg = self._start_ffmpeg(str(self.output_path), chrome_height)
+                self._segment_started = time.monotonic()
                 logger.info("FFmpeg started → %s", self.output_path)
                 # Anchor duration to the real recording start (not browser-join),
                 # so /peek and the hourly notice match the file that's growing.
@@ -669,6 +691,7 @@ class ZoomRecorder:
                 await self.on_error(str(exc))
         finally:
             elapsed = self.recording_elapsed_secs()
+            self._finalizing = True
             self._stop_ffmpeg()
             # Concat can be lengthy for big files — keep the loop responsive.
             await asyncio.to_thread(self._finalize_segments)
@@ -988,6 +1011,7 @@ class ZoomRecorder:
         seg = self._next_segment_path()
         self._segments.append(seg)
         self._ffmpeg = self._start_ffmpeg(str(seg), self._chrome_height)
+        self._segment_started = time.monotonic()
         logger.info("Recording resumed — new segment %s", seg.name)
 
     def _finalize_segments(self) -> None:

@@ -13,6 +13,9 @@ import types
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy  # noqa: F401 — imported before patch.dict(sys.modules) below, which
+# would otherwise drop it again; a C extension can't be imported twice.
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bot'))
 with tempfile.TemporaryDirectory() as log_dir:
@@ -22,6 +25,7 @@ with tempfile.TemporaryDirectory() as log_dir:
     with patch.dict(os.environ, TELEGRAM_TOKEN='123:offline-test', RECORDINGS_DIR=log_dir), \
          patch.dict(sys.modules, transcriber=types.ModuleType('transcriber')):
         spec.loader.exec_module(bot)
+bot.transcriber_mod.shutdown = AsyncMock()
 
 
 class BotFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -305,6 +309,41 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(finished, ['stop', 'finalized'])
         finally:
             bot._shutting_down = False
+
+    def _live(self):
+        recorder = types.SimpleNamespace(live_segments=lambda: None, output_path=None)
+        live = bot.live_mod.LiveTranscriber(recorder, default_model='medium', language='id', label='t')
+        live.session_num, live.name, live.chat_id, live.prompt_msg_id = 1, 'rapat', 7, 100
+        bot._live_tx['tok'] = live
+        self.addCleanup(bot._live_tx.clear)
+        return live
+
+    async def test_live_mode_choice_marks_the_button_and_is_changeable(self):
+        live = self._live()
+        self.query.data = 'livetx:large:tok'
+        await bot.cb_live_tx(self.update, self.context)
+        self.assertEqual(live.mode, 'large-v3')
+        _, kwargs = self.query.edit_message_text.call_args
+        labels = [b.text for row in kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertIn('✓ 🎙 Live Large', labels)
+        self.query.data = 'livetx:end:tok'
+        await bot.cb_live_tx(self.update, self.context)
+        self.assertEqual(live.mode, 'end')
+        self.assertEqual(live.end_action(), 'prompt')
+
+    async def test_live_mode_choice_is_refused_once_locked(self):
+        live = self._live()
+        live.locked, live.mode = True, 'medium'
+        self.query.data = 'livetx:skip:tok'
+        await bot.cb_live_tx(self.update, self.context)
+        self.assertEqual(live.mode, 'medium')
+        self.assertTrue(self.query.answer.call_args.kwargs.get('show_alert'))
+        self.query.edit_message_text.assert_not_called()
+
+    async def test_live_mode_choice_after_recording_ended(self):
+        self.query.data = 'livetx:medium:gone'
+        await bot.cb_live_tx(self.update, self.context)
+        self.assertIn('ended', self.query.answer.call_args.args[0])
 
     async def test_shutdown_with_no_recordings_is_a_noop(self):
         bot._shutting_down = False

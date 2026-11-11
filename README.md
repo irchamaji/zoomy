@@ -22,9 +22,14 @@ Zoomy uses Playwright to join a Zoom web client session on a virtual display (Xv
   → Playwright joins zoom.us/wc/<id>/join on a dedicated Xvfb display
   → Bot waits for first audio on the virtual sink (parec RMS check)
   → FFmpeg x11grab + PulseAudio null sink → libx264 MP4
+  → Telegram asks the transcription mode: Live Medium · Live Large · Wait till end · Skip
+    (Live: every ~15 min of audio is transcribed while recording, cut at the
+    quietest moment near the mark so no word is split; changeable until the
+    first part starts, auto-picks Live WHISPER_MODEL if unanswered)
   → Bot watches DOM for meeting-end signal
   → On end/stop: leaves via Zoom's Leave button, saves MP4 to /recordings, notifies Telegram
   → Uploads the MP4 to YouTube (unlisted), sends the link; Whisper transcription runs in parallel
+    (Live mode: only the last part is left, so the transcript follows within minutes)
   → 7 days after a successful upload the whole recording folder is deleted from the server
 ```
 
@@ -101,7 +106,9 @@ zoomy/
 ├── bot/
 │   ├── bot.py            # Telegram bot, command handlers, session flow
 │   ├── recorder.py       # ZoomRecorder + DisplayPool (Playwright + FFmpeg)
-│   ├── transcriber.py    # faster-whisper wrapper (MP4 → .txt + .srt)
+│   ├── transcriber.py    # Whisper worker client (MP4 → .txt + .srt)
+│   ├── whisper_worker.py # faster-whisper in its own reniced process
+│   ├── live_transcriber.py # live chunked transcription while recording
 │   ├── summarizer.py     # ChatGPT Codex wrapper (transcript → AI summary)
 │   ├── filebrowser.py    # FileBrowser Quantum API wrapper (public share links)
 │   ├── youtube.py        # YouTube upload + 7-day local retention cleanup
@@ -144,7 +151,10 @@ DEBUG=false                               # set true to save debug screenshots
 
 WHISPER_MODEL=medium                      # tiny | base | small | medium | large-v3
 WHISPER_LANGUAGE=id                       # BCP-47 code, or leave empty for auto-detect
-WHISPER_THREADS=                          # CPU threads (defaults to all cores)
+WHISPER_THREADS=                          # CPU threads (defaults to 10)
+WHISPER_NICE=5                            # Whisper worker niceness; recording keeps CPU priority
+LIVE_CHUNK_SECS=900                       # live transcription part length (seconds)
+LIVE_CUT_WINDOW_SECS=60                   # search ± this for the quietest cut point
 
 CLIPROXY_BASE_URL=http://cli-proxy-api:8317/v1  # private CLIProxyAPI service URL
 CLIPROXY_API_KEY=replace-with-random-secret      # matches cli-proxy/config.yaml api-keys entry
