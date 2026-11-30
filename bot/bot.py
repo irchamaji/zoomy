@@ -33,6 +33,7 @@ import live_transcriber as live_mod
 import summarizer as summarizer_mod
 import filebrowser as filebrowser_mod
 import youtube as youtube_mod
+import hermes as hermes_mod
 
 from recorder import ZoomRecorder, _display_pool, SILENT_SNOOZE_SECS, BREAKOUT_AUTOJOIN_SECS
 from store import RecordingSession, SessionStore
@@ -143,6 +144,9 @@ _live_tx: dict[str, "live_mod.LiveTranscriber"] = {}  # token → live transcrib
 _pending_youtube_retry: dict[str, str] = {}  # token → mp4_path of a failed upload
 _background_tasks: set[asyncio.Task] = set()  # strong refs so fire-and-forget tasks aren't GC'd
 _pending_summarize_txt: dict[str, str] = {}   # token → txt_path
+_pending_summary_choice: dict[str, dict] = {}
+# {token: {txt_path, chat_id, msg_id, send_token, timeout_task}} — Hermes / Zoomy / Skip prompt
+HERMES_AUTO_SECS = int(os.environ.get("HERMES_AUTO_SECONDS", "600"))
 _pending_summary_context: dict[int, dict] = {}
 # {user_id: {txt_path, folder_name, chat_id, prompt_msg_id, timeout_task}}
 _summary_conversations: dict[int, dict] = {}
@@ -314,15 +318,130 @@ async def _announce_transcript(
     token_send = secrets.token_hex(8)
     _pending_send_transcript[token_send] = str(txt_obj)
     kb_rows = [[InlineKeyboardButton("📄 Send Transcript", callback_data=f"send_txt:{token_send}")]]
+    text = f"✅ {done_verb} — {label} ({model})\n  {txt_obj.stem}.txt\n  {txt_obj.stem}.srt"
+
+    if _hermes_allowed(chat_id):
+        token = secrets.token_hex(8)
+        kb_rows.append(_summary_choice_row(token))
+        minutes = max(1, round(HERMES_AUTO_SECS / 60))
+        msg = await bot.send_message(
+            chat_id,
+            text + f"\n\nAI Summary oleh siapa? Otomatis ke 🦉 Hermes dalam {minutes} menit.",
+            reply_markup=InlineKeyboardMarkup(kb_rows),
+        )
+        state = {
+            "txt_path": str(txt_obj), "chat_id": chat_id,
+            "msg_id": msg.message_id, "send_token": token_send,
+        }
+        _pending_summary_choice[token] = state
+        state["timeout_task"] = asyncio.create_task(_summary_choice_timeout(token, bot))
+        return
+
     if summarizer_mod.is_configured():
         token_sum = secrets.token_hex(8)
         _pending_summarize_txt[token_sum] = str(txt_obj)
         kb_rows.append([InlineKeyboardButton("🤖 AI Summary", callback_data=f"summarize_txt:{token_sum}")])
+    await bot.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(kb_rows))
+
+
+# ── Hermes handoff ───────────────────────────────────────────────────────────
+
+def _hermes_allowed(chat_id: int) -> bool:
+    # Hermes runs on the owner's ChatGPT account and writes the owner's vault, so
+    # teammates' recordings never go there (they keep Zoomy's own summary).
+    return chat_id == OWNER_TELEGRAM_ID and hermes_mod.is_configured()
+
+
+def _summary_choice_row(token: str) -> list[InlineKeyboardButton]:
+    row = [InlineKeyboardButton("🦉 Hermes", callback_data=f"sumc_hermes:{token}")]
+    if summarizer_mod.is_configured():
+        row.append(InlineKeyboardButton("🤖 Zoomy", callback_data=f"sumc_zoomy:{token}"))
+    row.append(InlineKeyboardButton("⏭ Skip", callback_data=f"sumc_skip:{token}"))
+    return row
+
+
+async def _retire_summary_choice(bot, state: dict, note: str) -> None:
+    """Drop the choice row (keep Send Transcript) and append what happened."""
+    kb = None
+    send_token = state.get("send_token")
+    if send_token and send_token in _pending_send_transcript:
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📄 Send Transcript", callback_data=f"send_txt:{send_token}")
+        ]])
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=state["chat_id"], message_id=state["msg_id"], reply_markup=kb
+        )
+    except Exception as e:
+        logger.debug("Could not retire summary choice: %s", e)
+    if note:
+        await bot.send_message(state["chat_id"], note)
+
+
+async def _summary_choice_timeout(token: str, bot) -> None:
+    await asyncio.sleep(HERMES_AUTO_SECS)
+    state = _pending_summary_choice.pop(token, None)
+    if not state:
+        return
+    await _retire_summary_choice(bot, state, "")
+    await _handoff_to_hermes(bot, state["chat_id"], Path(state["txt_path"]), "auto")
+
+
+async def _handoff_to_hermes(bot, chat_id: int, txt_path: Path, trigger: str) -> None:
+    folder = txt_path.parent.name
+    if not txt_path.exists():
+        await bot.send_message(chat_id, f"⚠️ Transcript not found for {folder}.")
+        return
+    try:
+        payload = await hermes_mod.send_meeting(txt_path, trigger)
+    except Exception as e:
+        logger.warning("Hermes handoff failed for %s: %s", folder, e)
+        token = secrets.token_hex(8)
+        _pending_summary_choice[token] = {"txt_path": str(txt_path), "chat_id": chat_id}
+        await bot.send_message(
+            chat_id,
+            f"⚠️ Gagal mengirim ke Hermes — {folder}\n{str(e)[:200]}",
+            reply_markup=InlineKeyboardMarkup([_summary_choice_row(token)]),
+        )
+        return
+    auto = " (otomatis)" if trigger == "auto" else ""
+    yt = "" if payload.get("youtube_url") else "\nLink YouTube menyusul begitu upload selesai."
     await bot.send_message(
         chat_id,
-        f"✅ {done_verb} — {label} ({model})\n  {txt_obj.stem}.txt\n  {txt_obj.stem}.srt",
-        reply_markup=InlineKeyboardMarkup(kb_rows),
+        f"🦉 Diteruskan ke Hermes{auto} — {folder}\n"
+        f"Ringkasan, pertanyaan, dan note Obsidian dikirim Hermes di chat-nya.{yt}",
     )
+
+
+async def cb_summary_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    action, token = query.data.split(":", 1)
+    state = _pending_summary_choice.pop(token, None)
+    if not state:
+        await query.answer("Sudah diproses atau kedaluwarsa.", show_alert=True)
+        return
+    await query.answer()
+    task = state.get("timeout_task")
+    if task and task is not asyncio.current_task():
+        task.cancel()
+    txt_path = Path(state["txt_path"])
+    chat_id = state["chat_id"]
+    if "msg_id" in state:
+        await _retire_summary_choice(context.bot, state, "")
+    else:
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    if action == "sumc_hermes":
+        await _handoff_to_hermes(context.bot, chat_id, txt_path, "button")
+    elif action == "sumc_zoomy":
+        await _ask_summary_context(
+            update.effective_user.id, txt_path, txt_path.parent.name, chat_id, context.bot
+        )
+    else:
+        await context.bot.send_message(chat_id, f"⏭ AI Summary dilewati — {txt_path.parent.name}")
 
 
 # ── Live (chunked) transcription prompt ──────────────────────────────────────
@@ -508,6 +627,10 @@ async def _youtube_upload_task(bot, chat_id: int, mp4_path: Path, label: str) ->
         f"Local folder {folder} is deleted on {delete_on} "
         f"({youtube_mod.YOUTUBE_RETENTION_DAYS} days after upload).",
     )
+    try:
+        await hermes_mod.notify_youtube(mp4_path.parent)
+    except Exception as e:
+        logger.warning("Could not send YouTube link of %s to Hermes: %s", folder, e)
 
 
 async def cb_yt_retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -671,7 +794,7 @@ async def _guard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     # A second input workflow would steal replies from the current one.
     opens_input = data in {"rt_rename", "rt_summarize", "rt_resummarize", "rt_ask_ai"}
-    opens_input = opens_input or data.startswith("summarize_txt:") or bool(re.fullmatch(r"reschedule_\d+", data))
+    opens_input = opens_input or data.startswith(("summarize_txt:", "sumc_zoomy:")) or bool(re.fullmatch(r"reschedule_\d+", data))
     flow = _active_input_flow(user_id)
     if opens_input and flow:
         await query.answer(f"Finish {flow}, or send /cancel first.", show_alert=True)
@@ -2521,6 +2644,11 @@ async def _show_history_actions(message, state: dict) -> None:
                 ])
             else:
                 buttons.append([InlineKeyboardButton("🤖 AI Summary", callback_data="rt_summarize")])
+        if _hermes_allowed(message.chat_id):
+            sent = hermes_mod.read_marker(folder)
+            sum_note += "  ·  🦉 Hermes ✅" if sent else ""
+            label = "🦉 Kirim ulang ke Hermes" if sent else "🦉 Kirim ke Hermes"
+            buttons.append([InlineKeyboardButton(label, callback_data="rt_hermes")])
         if filebrowser_mod.is_configured():
             buttons.append([InlineKeyboardButton("📤 Share Link", callback_data="rt_share")])
         buttons.append([InlineKeyboardButton("✏️ Rename", callback_data="rt_rename")])
@@ -2869,6 +2997,22 @@ async def _ask_summary_context(user_id: int, txt_path: Path, folder_name: str, c
     state["timeout_task"] = asyncio.create_task(
         _summary_ctx_timeout(user_id, bot, chat_id, msg.message_id)
     )
+
+
+async def cb_rt_hermes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send (or re-send / backfill) a recording to Hermes from /history."""
+    query = update.callback_query
+    await query.answer()
+    user_id = update.effective_user.id
+    _cancel_history_timeout(user_id)
+    state = _history_state.pop(user_id, None)
+    if not state or not state.get("selected_file"):
+        await query.edit_message_text("Session expired. Use /history to start again.")
+        return
+    txt_path = state["selected_file"].with_suffix(".txt")
+    folder_name = state["selected_folder"].name
+    await query.edit_message_text(f"📁 <b>{html.escape(folder_name)}</b>", parse_mode="HTML")
+    await _handoff_to_hermes(context.bot, query.message.chat_id, txt_path, "history")
 
 
 async def cb_rt_summarize(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3692,6 +3836,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(cb_rt_transcribe,       pattern=r"^rt_transcribe:"))
     app.add_handler(CallbackQueryHandler(cb_rt_send_transcript,  pattern="^rt_send_transcript$"))
     app.add_handler(CallbackQueryHandler(cb_rt_summarize,        pattern="^rt_summarize$"))
+    app.add_handler(CallbackQueryHandler(cb_rt_hermes,           pattern="^rt_hermes$"))
+    app.add_handler(CallbackQueryHandler(cb_summary_choice,      pattern=r"^sumc_(hermes|zoomy|skip):"))
     app.add_handler(CallbackQueryHandler(cb_rt_resummarize,      pattern="^rt_resummarize$"))
     app.add_handler(CallbackQueryHandler(cb_rt_send_summary,     pattern="^rt_send_summary$"))
     app.add_handler(CallbackQueryHandler(cb_rt_ask_ai,           pattern="^rt_ask_ai$"))

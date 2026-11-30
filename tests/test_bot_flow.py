@@ -4,6 +4,9 @@ Run: python -m unittest discover -s tests -v
 Requires bot requirements except faster-whisper (audio inference is not exercised).
 """
 import asyncio
+import hashlib
+import hmac
+import json
 import importlib.util
 import os
 from pathlib import Path
@@ -439,6 +442,103 @@ class BotFlowTests(unittest.IsolatedAsyncioTestCase):
             await recorder.stop()
             await asyncio.wait_for(task, timeout=1)
             self.assertLess(asyncio.get_running_loop().time() - started, 1)
+
+
+class HermesHandoffTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.rec = Path(self.tmp.name)
+        self.folder = self.rec / 'Rapat IKASANDI_20261130'
+        self.folder.mkdir()
+        self.txt = self.folder / 'Rapat IKASANDI.txt'
+        self.txt.write_text('halo', encoding='utf-8')
+        (self.folder / '.metadata.json').write_text(json.dumps({
+            'recording_name': 'Rapat IKASANDI',
+            'url': 'https://us06web.zoom.us/j/81021628209?pwd=SECRETPASS',
+            'duration_seconds': 3600, 'started_at': '2026-11-30T09:00:00',
+            'transcript': {'model': 'medium'}}), encoding='utf-8')
+        self.patches = [
+            patch.object(bot.hermes_mod, 'HERMES_WEBHOOK_URL', 'http://hermes.test/webhooks/zoomy'),
+            patch.object(bot.hermes_mod, 'HERMES_WEBHOOK_SECRET', 's3cret'),
+            patch.object(bot.hermes_mod, 'RECORDINGS_DIR', self.rec),
+            patch.object(bot.hermes_mod, 'HERMES_HOST_RECORDINGS_DIR', '/host/rec'),
+        ]
+        for p in self.patches:
+            p.start()
+        bot._pending_summary_choice.clear()
+        self.sent = types.SimpleNamespace(message_id=55)
+        self.bot = types.SimpleNamespace(
+            send_message=AsyncMock(return_value=self.sent), edit_message_reply_markup=AsyncMock())
+
+    async def asyncTearDown(self):
+        for state in bot._pending_summary_choice.values():
+            if state.get('timeout_task'):
+                state['timeout_task'].cancel()
+        await asyncio.sleep(0)
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_payload_uses_host_paths_and_never_the_passcode(self):
+        payload = bot.hermes_mod.meeting_payload(self.txt, 'button')
+        self.assertEqual(payload['transcript_txt'], '/host/rec/Rapat IKASANDI_20261130/Rapat IKASANDI.txt')
+        self.assertEqual(payload['zoom_meeting_id'], '81021628209')
+        self.assertNotIn('SECRETPASS', json.dumps(payload))
+
+    async def test_post_is_signed_the_way_hermes_verifies_it(self):
+        captured = {}
+
+        async def fake_post(self_client, url, content, headers):
+            captured.update(url=url, body=content, headers=headers)
+            return types.SimpleNamespace(status_code=202, json=lambda: {'delivery_id': 'd1'})
+
+        with patch.object(bot.hermes_mod.httpx.AsyncClient, 'post', fake_post):
+            await bot.hermes_mod.send_meeting(self.txt, 'button')
+        h = captured['headers']
+        expected = hmac.new(b's3cret', h['X-Webhook-Timestamp'].encode() + b'.' + captured['body'],
+                            hashlib.sha256).hexdigest()
+        self.assertEqual(h['X-Webhook-Signature-V2'], expected)
+        self.assertEqual(bot.hermes_mod.read_marker(self.folder)['delivery_id'], 'd1')
+
+    async def test_owner_gets_choice_and_timeout_hands_off_to_hermes(self):
+        with patch.object(bot, 'OWNER_TELEGRAM_ID', 7), patch.object(bot, 'HERMES_AUTO_SECS', 0), \
+             patch.object(bot.hermes_mod, 'send_meeting', AsyncMock(return_value={'youtube_url': ''})) as send:
+            await bot._announce_transcript(self.bot, 7, self.txt, 'Session 1', 'medium', 'Transcript saved')
+            rows = self.bot.send_message.call_args_list[0].kwargs['reply_markup'].inline_keyboard
+            self.assertTrue(rows[1][0].callback_data.startswith('sumc_hermes:'))
+            for _ in range(5):
+                await asyncio.sleep(0)
+        send.assert_awaited_once_with(self.txt, 'auto')
+        self.assertEqual(bot._pending_summary_choice, {})
+        self.assertIn('Diteruskan ke Hermes (otomatis)', self.bot.send_message.call_args.args[1])
+
+    async def test_teammate_keeps_zoomy_summary_button(self):
+        with patch.object(bot, 'OWNER_TELEGRAM_ID', 7):
+            await bot._announce_transcript(self.bot, 8, self.txt, 'Session 1', 'medium', 'Transcript saved')
+        datas = [b.callback_data for row in self.bot.send_message.call_args.kwargs['reply_markup'].inline_keyboard
+                 for b in row]
+        self.assertFalse(any(d.startswith('sumc_') for d in datas))
+        self.assertEqual(bot._pending_summary_choice, {})
+
+    async def test_failed_handoff_offers_retry_choice(self):
+        with patch.object(bot.hermes_mod, 'send_meeting',
+                          AsyncMock(side_effect=bot.hermes_mod.HermesError('down'))):
+            await bot._handoff_to_hermes(self.bot, 7, self.txt, 'button')
+        call = self.bot.send_message.call_args
+        self.assertIn('Gagal mengirim ke Hermes', call.args[1])
+        token = call.kwargs['reply_markup'].inline_keyboard[0][0].callback_data.split(':', 1)[1]
+        self.assertIn(token, bot._pending_summary_choice)
+
+    async def test_youtube_link_is_sent_only_when_hermes_is_waiting_for_it(self):
+        post = AsyncMock(return_value={})
+        with patch.object(bot.hermes_mod, '_post', post):
+            self.assertFalse(await bot.hermes_mod.notify_youtube(self.folder))  # never sent to Hermes
+            (self.folder / '.hermes.json').write_text(json.dumps({'youtube_url': ''}))
+            (self.folder / '.youtube.json').write_text(json.dumps({'video_id': 'v', 'url': 'https://youtu.be/v'}))
+            self.assertTrue(await bot.hermes_mod.notify_youtube(self.folder))
+            self.assertFalse(await bot.hermes_mod.notify_youtube(self.folder))  # already told
+        post.assert_awaited_once_with(
+            {'event': 'youtube_ready', 'folder': self.folder.name, 'youtube_url': 'https://youtu.be/v'})
 
 
 if __name__ == '__main__':
